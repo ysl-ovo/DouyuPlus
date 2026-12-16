@@ -1,12 +1,11 @@
 package io.github.ysl_ovo.douyuplus.hooks;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Context;
 import android.content.ContextWrapper;
-import android.content.DialogInterface;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.os.Bundle;
 import android.util.Log;
@@ -16,15 +15,13 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
-import android.widget.Switch;
 import android.widget.TextView;
-import android.widget.Toast;
 import io.github.ysl_ovo.douyuplus.BuildConfig;
 import io.github.ysl_ovo.douyuplus.DouyuLog;
 import io.github.ysl_ovo.douyuplus.DouyuPlusConfig;
-import io.github.ysl_ovo.douyuplus.TestRunner;
 import io.github.ysl_ovo.douyuplus.views.DouyuPlusIconDrawable;
+import io.github.ysl_ovo.douyuplus.views.SettingsDialog;
+import io.github.ysl_ovo.douyuplus.views.SettingsTheme;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
@@ -37,13 +34,21 @@ import java.lang.reflect.Field;
  * 1. 【首要入口】在「我的」页面顶部「签到」按钮（日历图标）的右侧，注入专属绘制的矢量齿轮+加号图标；
  *    避开页面上滑时昵称移至顶栏产生的文字重合，享有充足安全间距；
  * 2. 【兼容入口】在「设置」页面 (SetupActivity) 顶部保留独立条目；
- * 点击均弹出独立的斗鱼Plus增强与平板设置面板。
+ * 点击均弹出分组卡片化、适配深浅色模式的斗鱼Plus设置面板。
  */
 public class SettingsHook {
     private static final String TAG = "DouyuPlus_Settings";
     private static final String TAG_TOPBAR_ENTRY = "douyuplus_topbar_entry";
+    private static final String TAG_SETTINGS_ENTRY = "douyuplus_settings_entry";
+    private static final String TAG_ENTRY_ICON = "douyuplus_entry_icon";
+    private static final String TAG_ENTRY_TITLE = "douyuplus_entry_title";
+    private static final String TAG_ENTRY_SUB = "douyuplus_sub_tv";
+    private static final int SETUP_FIRST_ITEM_ID = 2131368119;
+
+    private static volatile ClassLoader sAppClassLoader;
 
     public static void hook(final XC_LoadPackage.LoadPackageParam lpparam) {
+        sAppClassLoader = lpparam.classLoader;
         hookSetupActivity(lpparam);
         hookUserCenterTopBar(lpparam);
     }
@@ -214,7 +219,7 @@ public class SettingsHook {
         plusBtn.setContentDescription("斗鱼Plus 设置");
 
         final DouyuPlusIconDrawable drawable = new DouyuPlusIconDrawable();
-        boolean isDark = isDarkTheme(classLoader);
+        boolean isDark = SettingsTheme.isDarkMode(ctx, classLoader);
         drawable.setIconColor(isDark ? Color.parseColor("#DDDDDD") : Color.parseColor("#333333"));
         plusBtn.setImageDrawable(drawable);
 
@@ -283,21 +288,12 @@ public class SettingsHook {
                 if (entry instanceof ImageView) {
                     Drawable d = ((ImageView) entry).getDrawable();
                     if (d instanceof DouyuPlusIconDrawable) {
-                        boolean isDark = isDarkTheme(classLoader);
+                        boolean isDark = SettingsTheme.isDarkMode(container.getContext(), classLoader);
                         ((DouyuPlusIconDrawable) d).setIconColor(isDark ? Color.parseColor("#DDDDDD") : Color.parseColor("#333333"));
                     }
                 }
             }
         } catch (Throwable ignored) {}
-    }
-
-    private static boolean isDarkTheme(ClassLoader classLoader) {
-        try {
-            Class<?> baseThemeUtilsCls = XposedHelpers.findClass("com.douyu.lib.theme.BaseThemeUtils", classLoader);
-            return (Boolean) XposedHelpers.callStaticMethod(baseThemeUtilsCls, "i");
-        } catch (Throwable ignored) {
-            return false;
-        }
     }
 
     private static Activity getActivity(Context context) {
@@ -327,22 +323,21 @@ public class SettingsHook {
                     DouyuPlusConfig.init(act);
 
                     try {
-                        View firstItem = act.findViewById(2131368119);
+                        View firstItem = act.findViewById(SETUP_FIRST_ITEM_ID);
                         if (firstItem != null && firstItem.getParent() instanceof ViewGroup) {
                             ViewGroup container = (ViewGroup) firstItem.getParent();
-                            if (container.findViewWithTag("douyuplus_settings_entry") != null) {
+                            if (container.findViewWithTag(TAG_SETTINGS_ENTRY) != null) {
                                 return;
                             }
 
-                            float density = act.getResources().getDisplayMetrics().density;
-                            View entryView = createDouyuPlusEntryView(act);
-                            entryView.setTag("douyuplus_settings_entry");
+                            View entryView = createDouyuPlusEntryView(act, lpparam.classLoader, firstItem);
+                            entryView.setTag(TAG_SETTINGS_ENTRY);
                             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                                     ViewGroup.LayoutParams.MATCH_PARENT,
-                                    (int) (54 * density)
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    SettingsTheme.dp(act, 54)
                             );
-                            lp.topMargin = (int) (8 * density);
-                            lp.bottomMargin = (int) (8 * density);
+                            lp.topMargin = SettingsTheme.dp(act, 8);
+                            lp.bottomMargin = SettingsTheme.dp(act, 8);
                             container.addView(entryView, 0, lp);
                             DouyuLog.d(TAG, "Injected DouyuPlus settings entry into SetupActivity");
                         }
@@ -351,36 +346,60 @@ public class SettingsHook {
                     }
                 }
             });
+
+            // 返回设置页或页内切换主题后同步更新条目配色与已启数量
+            try {
+                XposedHelpers.findAndHookMethod(setupActCls, "onResume", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                        Activity act = (Activity) param.thisObject;
+                        View firstItem = act.findViewById(SETUP_FIRST_ITEM_ID);
+                        if (firstItem != null && firstItem.getParent() instanceof ViewGroup) {
+                            ViewGroup container = (ViewGroup) firstItem.getParent();
+                            View entryView = container.findViewWithTag(TAG_SETTINGS_ENTRY);
+                            if (entryView != null) {
+                                applyEntryTheme(entryView, act, lpparam.classLoader, firstItem);
+                            }
+                        }
+                    }
+                });
+            } catch (Throwable ignored) {}
         } catch (Throwable t) {
             Log.w(TAG, "Failed to hook SetupActivity", t);
         }
     }
 
-    private static View createDouyuPlusEntryView(final Activity activity) {
-        float density = activity.getResources().getDisplayMetrics().density;
+    private static View createDouyuPlusEntryView(final Activity activity, final ClassLoader classLoader, final View firstItem) {
         LinearLayout layout = new LinearLayout(activity);
         layout.setOrientation(LinearLayout.HORIZONTAL);
         layout.setGravity(Gravity.CENTER_VERTICAL);
-        layout.setBackgroundColor(Color.WHITE);
-        int padH = (int) (16 * density);
+        int padH = SettingsTheme.dp(activity, 16);
         layout.setPadding(padH, 0, padH, 0);
         layout.setClickable(true);
         layout.setFocusable(true);
 
+        ImageView iconIv = new ImageView(activity);
+        iconIv.setTag(TAG_ENTRY_ICON);
+        iconIv.setImageDrawable(new DouyuPlusIconDrawable());
+        int iconSize = SettingsTheme.dp(activity, 20);
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(iconSize, iconSize);
+        iconLp.rightMargin = SettingsTheme.dp(activity, 10);
+        layout.addView(iconIv, iconLp);
+
         TextView titleTv = new TextView(activity);
-        titleTv.setText("斗鱼Plus (DouyuPlus) 模块设置");
+        titleTv.setTag(TAG_ENTRY_TITLE);
+        titleTv.setText("斗鱼Plus 设置");
         titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        titleTv.setTextColor(Color.parseColor("#222222"));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
         layout.addView(titleTv, lp);
 
         final TextView subTv = new TextView(activity);
-        subTv.setTag("douyuplus_sub_tv");
-        subTv.setText(getEntrySubtitleText());
-        subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        subTv.setTextColor(Color.parseColor("#FF5D23"));
+        subTv.setTag(TAG_ENTRY_SUB);
+        subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         layout.addView(subTv);
+
+        applyEntryTheme(layout, activity, classLoader, firstItem);
 
         layout.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -391,513 +410,80 @@ public class SettingsHook {
         return layout;
     }
 
-    private static String getEntrySubtitleText() {
-        return DouyuPlusConfig.isPadModeEnabled() ? "平板宽屏已开启 >" : "平板宽屏 / 去广告 >";
+    private static void applyEntryTheme(View entryView, Activity activity, ClassLoader classLoader, View firstItem) {
+        if (entryView == null || activity == null) return;
+        boolean isDark = SettingsTheme.isDarkMode(activity, classLoader);
+        SettingsTheme.Palette p = SettingsTheme.of(isDark);
+
+        int bgColor = resolveHostItemBgColor(firstItem, p.entryRowBg);
+        entryView.setBackground(SettingsTheme.rippleWithBackground(new ColorDrawable(bgColor), p.ripple));
+
+        View iconView = entryView.findViewWithTag(TAG_ENTRY_ICON);
+        if (iconView instanceof ImageView) {
+            Drawable d = ((ImageView) iconView).getDrawable();
+            if (d instanceof DouyuPlusIconDrawable) {
+                ((DouyuPlusIconDrawable) d).setIconColor(p.accent);
+            }
+        }
+
+        View titleView = entryView.findViewWithTag(TAG_ENTRY_TITLE);
+        if (titleView instanceof TextView) {
+            ((TextView) titleView).setTextColor(p.textPrimary);
+        }
+
+        View subView = entryView.findViewWithTag(TAG_ENTRY_SUB);
+        if (subView instanceof TextView) {
+            TextView subTv = (TextView) subView;
+            subTv.setText(getEntrySubtitleText(activity));
+            subTv.setTextColor(p.accent);
+        }
+    }
+
+    private static int resolveHostItemBgColor(View hostItem, int fallbackColor) {
+        if (hostItem != null) {
+            Drawable bg = hostItem.getBackground();
+            if (bg instanceof ColorDrawable) {
+                int color = ((ColorDrawable) bg).getColor();
+                if (Color.alpha(color) > 0) {
+                    return color;
+                }
+            }
+        }
+        return fallbackColor;
+    }
+
+    private static String getEntrySubtitleText(Context context) {
+        int enabledCount = countEnabledFeatures(context);
+        return "v" + BuildConfig.VERSION_NAME + " · 已启 " + enabledCount + " 项 ›";
+    }
+
+    private static int countEnabledFeatures(Context ctx) {
+        int count = 0;
+        if (DouyuPlusConfig.isEnabled(ctx, DouyuPlusConfig.KEY_PAD_MODE, false)) count++;
+        if (DouyuPlusConfig.isEnabled(ctx, DouyuPlusConfig.KEY_HOME_FOLLOW_TAB, true)) count++;
+        if (DouyuPlusConfig.isEnabled(ctx, DouyuPlusConfig.KEY_HIDE_BOTTOM_PLUS, DouyuPlusConfig.DEFAULT_HIDE_BOTTOM_PLUS)) count++;
+        if (DouyuPlusConfig.getAutoQualityMode(ctx) != DouyuPlusConfig.AUTO_QUALITY_OFF) count++;
+        if (DouyuPlusConfig.isEnabled(ctx, DouyuPlusConfig.KEY_AUTO_SWITCH_LINE, DouyuPlusConfig.DEFAULT_AUTO_SWITCH_LINE)) count++;
+        if (DouyuPlusConfig.isEnabled(ctx, DouyuPlusConfig.KEY_AI_STRENGTHEN, true)) count++;
+        if (DouyuPlusConfig.isEnabled(ctx, DouyuPlusConfig.KEY_DANMU_CLEAN, true)) count++;
+        if (DouyuPlusConfig.isEnabled(ctx, DouyuPlusConfig.KEY_DANMU_MERGE, true)) count++;
+        if (DouyuPlusConfig.isEnabled(ctx, DouyuPlusConfig.KEY_DANMU_SUFFIX, true)) count++;
+        if (DouyuPlusConfig.isEnabled(ctx, DouyuPlusConfig.KEY_ADD_ONE_NO_CD, true)) count++;
+        if (DouyuPlusConfig.isEnabled(ctx, DouyuPlusConfig.KEY_AD_BLOCK, true)) count++;
+        if (DouyuPlusConfig.isEnabled(ctx, DouyuPlusConfig.KEY_PERFORMANCE, true)) count++;
+        return count;
     }
 
     public static void showDouyuPlusSettingsDialog(final Activity activity, final TextView subTv) {
-        float density = activity.getResources().getDisplayMetrics().density;
-        int pad = (int) (20 * density);
-
-        ScrollView scrollView = new ScrollView(activity);
-        scrollView.setBackgroundColor(Color.WHITE);
-        LinearLayout root = new LinearLayout(activity);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.WHITE);
-        root.setPadding(pad, (int) (12 * density), pad, (int) (8 * density));
-        scrollView.addView(root);
-
-        // 1. 强制平板/大屏宽屏模式
-        addSwitchRow(
-                activity,
-                root,
-                "强制解锁平板宽屏与横屏模式",
-                "解决小米平板等设备两侧留空问题：强制开启大屏 4 列网格布局、传感器横屏与直播间自动全屏铺满",
-                DouyuPlusConfig.KEY_PAD_MODE,
-                false
-        );
-
-        // 3. 去广告与挂件净化
-        addSwitchRow(
-                activity,
-                root,
-                "去除全站广告与直播间挂件",
-                "拦截开屏/信息流广告、首页青少年模式引导弹窗、直播间右下角与全屏右侧活动/语音厅广告、底栏带货与手游入口（保留快捷弹幕/互动/礼物盒）",
-                DouyuPlusConfig.KEY_AD_BLOCK,
-                true
-        );
-
-        // 4. 首页底栏「关注」页优化
-        addSwitchRow(
-                activity,
-                root,
-                "底栏「关注」直达【直播中】",
-                "将首页底栏第 2 项替换为「关注」并默认定位到【直播中】分栏",
-                DouyuPlusConfig.KEY_HOME_FOLLOW_TAB,
-                true
-        );
-
-        // 5. 全屏弹幕纯净文本化
-        addSwitchRow(
-                activity,
-                root,
-                "全屏弹幕纯净模式",
-                "去除炫彩弹幕背景气泡、粉丝牌前缀、贵族特效与头尾挂件，恢复清爽纯文本弹幕",
-                DouyuPlusConfig.KEY_DANMU_CLEAN,
-                true
-        );
-
-        // 6. 弹幕零宽字符防重复
-        addSwitchRow(
-                activity,
-                root,
-                "弹幕防重复隐形后缀",
-                "发送弹幕时自动追加不可见零宽字符，避免相同弹幕被系统吞掉",
-                DouyuPlusConfig.KEY_DANMU_SUFFIX,
-                true
-        );
-
-        // 7. 弹幕 +1 无冷却
-        addSwitchRow(
-                activity,
-                root,
-                "解除弹幕 +1 冷却限制",
-                "移除直播间弹幕复制/+1 按钮的 60 秒冷却时间",
-                DouyuPlusConfig.KEY_ADD_ONE_NO_CD,
-                true
-        );
-
-        // 8. 自适应画质增强 (高通 SGSR + AMD CAS)
-        addSwitchRow(
-                activity,
-                root,
-                "自适应画质增强 (SGSR + CAS)",
-                "解锁所有直播间画质增强功能与实时强度调节滑块。低画质放大播放自动启用高通 SGSR 1.0 空间超分辨率重建，2K点对点与缩小播放自动启用 AMD FidelityFX CAS 纯正抗锯齿对比度自适应锐化，彻底告别文字发虚与细节粘连",
-                DouyuPlusConfig.KEY_AI_STRENGTHEN,
-                true
-        );
-
-        // 9. 重复飘屏弹幕合并显示
-        addSwitchRow(
-                activity,
-                root,
-                "重复飘屏弹幕合并 (xN)",
-                "自动识别并合并屏幕上正在滑过的重复弹幕，后续重复项不重复显示，并在首条弹幕末尾显示连击计数 (xN)，保持直播画面清爽整洁",
-                DouyuPlusConfig.KEY_DANMU_MERGE,
-                true
-        );
-
-        // 10. 自动最高画质切换 (支持 WiFi / 任何网络环境 + 手动切换豁免)
-        addAutoQualityRow(activity, root);
-
-        // 10b. 进房自动切换备用线路 (独立于自动画质，避开默认主线并按权重切换非 RTC 备用线路)
-        addSwitchRow(activity, root,
-                "进房自动切换备用线路",
-                "进入直播间时自动避开默认主线，按权重优先切换至一条非默认、非 RTC 的备用线路（独立配置，不随切画质重切）",
-                DouyuPlusConfig.KEY_AUTO_SWITCH_LINE,
-                DouyuPlusConfig.DEFAULT_AUTO_SWITCH_LINE);
-
-        // 11. 去除底栏中间「+」号按钮 (默认去除)
-        addSwitchRow(
-                activity,
-                root,
-                "去除底栏中间「+」号",
-                "隐藏底部导航栏中间的发布/开播按钮，剩余 4 个底栏项（首页、关注、动态、我的）均匀居中分布（默认开启）",
-                DouyuPlusConfig.KEY_HIDE_BOTTOM_PLUS,
-                true
-        );
-
-        // 11b. 后台省电与统计风控净化
-        addSwitchRow(
-                activity,
-                root,
-                "后台省电与遥测统计净化",
-                "禁用 Bugly 异常轮询、友盟统计、神策埋点、腾讯神盾风控扫描与后台推送保活守护服务（默认开启）",
-                DouyuPlusConfig.KEY_PERFORMANCE,
-                true
-        );
-
-        // 12. 自定义启动落地页面 (四选一)
-        addDefaultStartPageRow(activity, root);
-
-        // 13. 调试模式与一键复制运行日志
-        addDebugModeRows(activity, root);
-
-        AlertDialog.Builder builder = new AlertDialog.Builder(
-                activity,
-                android.R.style.Theme_DeviceDefault_Light_Dialog_Alert
-        );
-        builder.setTitle("斗鱼Plus 设置 v" + BuildConfig.VERSION_NAME);
-        builder.setView(scrollView);
-        builder.setPositiveButton("保存并重启应用生效", new DialogInterface.OnClickListener() {
+        if (activity == null || activity.isFinishing()) return;
+        ClassLoader cl = sAppClassLoader != null ? sAppClassLoader : activity.getClassLoader();
+        SettingsDialog.show(activity, cl, new Runnable() {
             @Override
-            public void onClick(DialogInterface dialog, int which) {
+            public void run() {
                 if (subTv != null) {
-                    subTv.setText(getEntrySubtitleText());
-                }
-                Toast.makeText(activity, "设置已保存，正在重启斗鱼生效...", Toast.LENGTH_SHORT).show();
-                restartApp(activity);
-            }
-        });
-        builder.setNegativeButton("稍后手动重启", new DialogInterface.OnClickListener() {
-            @Override
-            public void onClick(DialogInterface dialog, int which) {
-                if (subTv != null) {
-                    subTv.setText(getEntrySubtitleText());
+                    subTv.setText(getEntrySubtitleText(activity));
                 }
             }
         });
-        builder.show();
-    }
-
-    private static void addSwitchRow(
-            final Context context,
-            LinearLayout parent,
-            String title,
-            String desc,
-            final String prefKey,
-            boolean defaultVal
-    ) {
-        float density = context.getResources().getDisplayMetrics().density;
-
-        LinearLayout row = new LinearLayout(context);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, (int) (10 * density), 0, (int) (10 * density));
-
-        LinearLayout textCol = new LinearLayout(context);
-        textCol.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
-        textLp.rightMargin = (int) (12 * density);
-
-        TextView titleView = new TextView(context);
-        titleView.setText(title);
-        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        titleView.setTypeface(Typeface.DEFAULT_BOLD);
-        titleView.setTextColor(Color.parseColor("#222222"));
-        textCol.addView(titleView);
-
-        TextView descView = new TextView(context);
-        descView.setText(desc);
-        descView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        descView.setTextColor(Color.parseColor("#777777"));
-        descView.setPadding(0, (int) (3 * density), 0, 0);
-        textCol.addView(descView);
-
-        row.addView(textCol, textLp);
-
-        final Switch sw = new Switch(context);
-        sw.setChecked(DouyuPlusConfig.isEnabled(context, prefKey, defaultVal));
-        sw.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                DouyuPlusConfig.setEnabled(context, prefKey, sw.isChecked());
-            }
-        });
-        row.addView(sw);
-
-        row.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                boolean newState = !sw.isChecked();
-                sw.setChecked(newState);
-                DouyuPlusConfig.setEnabled(context, prefKey, newState);
-            }
-        });
-
-        parent.addView(row);
-
-        View divider = new View(context);
-        divider.setBackgroundColor(Color.parseColor("#EEEEEE"));
-        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1);
-        parent.addView(divider, divLp);
-    }
-
-    private static void addAutoQualityRow(final Activity activity, LinearLayout parent) {
-        float density = activity.getResources().getDisplayMetrics().density;
-
-        LinearLayout row = new LinearLayout(activity);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, (int) (10 * density), 0, (int) (10 * density));
-        row.setClickable(true);
-        row.setFocusable(true);
-
-        LinearLayout textCol = new LinearLayout(activity);
-        textCol.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
-        textLp.rightMargin = (int) (12 * density);
-
-        TextView titleView = new TextView(activity);
-        titleView.setText("自动最高画质切换");
-        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        titleView.setTypeface(Typeface.DEFAULT_BOLD);
-        titleView.setTextColor(Color.parseColor("#222222"));
-        textCol.addView(titleView);
-
-        TextView descView = new TextView(activity);
-        descView.setText("进直播间自动切换最高清晰度 (4K/2K/原画/蓝光/超清)，智能避开钻粉限制。手动选择其他画质时不会强行回切");
-        descView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        descView.setTextColor(Color.parseColor("#777777"));
-        descView.setPadding(0, (int) (3 * density), 0, 0);
-        textCol.addView(descView);
-
-        row.addView(textCol, textLp);
-
-        final TextView valView = new TextView(activity);
-        valView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        valView.setTextColor(Color.parseColor("#FF5D23"));
-        valView.setText(getQualityModeText(DouyuPlusConfig.getAutoQualityMode(activity)));
-        row.addView(valView);
-
-        row.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                final String[] items = new String[]{
-                        "关闭自动切换",
-                        "仅在 WiFi 下生效 (推荐)",
-                        "任何网络均生效 (消耗流量)"
-                };
-                int currentMode = DouyuPlusConfig.getAutoQualityMode(activity);
-                new AlertDialog.Builder(activity)
-                        .setTitle("选择自动最高画质模式")
-                        .setSingleChoiceItems(items, currentMode, new DialogInterface.OnClickListener() {
-                            @Override
-                            public void onClick(DialogInterface dialog, int which) {
-                                DouyuPlusConfig.setAutoQualityMode(activity, which);
-                                valView.setText(getQualityModeText(which));
-                                dialog.dismiss();
-                                Toast.makeText(activity, "已设置为: " + items[which], Toast.LENGTH_SHORT).show();
-                            }
-                        })
-                        .setNegativeButton("取消", null)
-                        .show();
-            }
-        });
-
-        parent.addView(row);
-
-        View divider = new View(activity);
-        divider.setBackgroundColor(Color.parseColor("#EEEEEE"));
-        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1);
-        parent.addView(divider, divLp);
-    }
-
-    private static String getQualityModeText(int mode) {
-        switch (mode) {
-            case DouyuPlusConfig.AUTO_QUALITY_WIFI_ONLY:
-                return "仅在 WiFi 下 >";
-            case DouyuPlusConfig.AUTO_QUALITY_ALWAYS:
-                return "任何时候 >";
-            case DouyuPlusConfig.AUTO_QUALITY_OFF:
-            default:
-                return "已关闭 >";
-        }
-    }
-
-    private static void addDefaultStartPageRow(final Activity activity, LinearLayout parent) {
-        float density = activity.getResources().getDisplayMetrics().density;
-
-        LinearLayout row = new LinearLayout(activity);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, (int) (10 * density), 0, (int) (10 * density));
-        row.setClickable(true);
-        row.setFocusable(true);
-
-        LinearLayout textCol = new LinearLayout(activity);
-        textCol.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
-        textLp.rightMargin = (int) (12 * density);
-
-        TextView titleView = new TextView(activity);
-        titleView.setText("启动默认落地页面");
-        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        titleView.setTypeface(Typeface.DEFAULT_BOLD);
-        titleView.setTextColor(Color.parseColor("#222222"));
-        textCol.addView(titleView);
-
-        TextView descView = new TextView(activity);
-        descView.setText("打开斗鱼时直接进入所选的底栏页面（无需手动点击切换）");
-        descView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        descView.setTextColor(Color.parseColor("#777777"));
-        descView.setPadding(0, (int) (3 * density), 0, 0);
-        textCol.addView(descView);
-
-        row.addView(textCol, textLp);
-
-        final TextView valView = new TextView(activity);
-        valView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        valView.setTextColor(Color.parseColor("#FF5D23"));
-        valView.setText(getStartPageText(DouyuPlusConfig.getDefaultStartPage(activity)));
-        row.addView(valView);
-
-        row.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                final String[] items = new String[]{
-                        "首页 (默认推荐)",
-                        "关注 (直达直播中)",
-                        "动态",
-                        "我的"
-                };
-                int currentPage = DouyuPlusConfig.getDefaultStartPage(activity);
-                new AlertDialog.Builder(activity)
-                        .setTitle("选择打开 App 后的默认页面")
-                        .setSingleChoiceItems(items, currentPage, new DialogInterface.OnClickListener() {
-                            @Override
-                            public void onClick(DialogInterface dialog, int which) {
-                                DouyuPlusConfig.setDefaultStartPage(activity, which);
-                                valView.setText(getStartPageText(which));
-                                dialog.dismiss();
-                                Toast.makeText(activity, "已设置为: " + items[which], Toast.LENGTH_SHORT).show();
-                            }
-                        })
-                        .setNegativeButton("取消", null)
-                        .show();
-            }
-        });
-
-        parent.addView(row);
-
-        View divider = new View(activity);
-        divider.setBackgroundColor(Color.parseColor("#EEEEEE"));
-        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1);
-        parent.addView(divider, divLp);
-    }
-
-    private static String getStartPageText(int page) {
-        switch (page) {
-            case DouyuPlusConfig.START_PAGE_FOLLOW:
-                return "关注 >";
-            case DouyuPlusConfig.START_PAGE_DYNAMIC:
-                return "动态 >";
-            case DouyuPlusConfig.START_PAGE_MINE:
-                return "我的 >";
-            case DouyuPlusConfig.START_PAGE_HOME:
-            default:
-                return "首页 >";
-        }
-    }
-
-    private static void addDebugModeRows(final Activity activity, LinearLayout parent) {
-        float density = activity.getResources().getDisplayMetrics().density;
-
-        // 13a. 调试模式开关
-        LinearLayout switchRow = new LinearLayout(activity);
-        switchRow.setOrientation(LinearLayout.HORIZONTAL);
-        switchRow.setGravity(Gravity.CENTER_VERTICAL);
-        switchRow.setPadding(0, (int) (10 * density), 0, (int) (10 * density));
-
-        LinearLayout textCol = new LinearLayout(activity);
-        textCol.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
-        textLp.rightMargin = (int) (12 * density);
-
-        TextView titleView = new TextView(activity);
-        titleView.setText("开启调试模式");
-        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        titleView.setTypeface(Typeface.DEFAULT_BOLD);
-        titleView.setTextColor(Color.parseColor("#222222"));
-        textCol.addView(titleView);
-
-        TextView descView = new TextView(activity);
-        descView.setText("在内存中环形记录最近 600 条模块日志与异常信息（零磁盘写入，默认关闭）");
-        descView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        descView.setTextColor(Color.parseColor("#777777"));
-        descView.setPadding(0, (int) (3 * density), 0, 0);
-        textCol.addView(descView);
-
-        switchRow.addView(textCol, textLp);
-
-        final Switch sw = new Switch(activity);
-        sw.setChecked(DouyuPlusConfig.isEnabled(activity, DouyuPlusConfig.KEY_DEBUG_MODE, false));
-        sw.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                boolean enabled = sw.isChecked();
-                DouyuPlusConfig.setEnabled(activity, DouyuPlusConfig.KEY_DEBUG_MODE, enabled);
-                if (enabled) {
-                    TestRunner.startLogCollectorIfNeeded();
-                }
-            }
-        });
-        switchRow.addView(sw);
-
-        switchRow.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                boolean newState = !sw.isChecked();
-                sw.setChecked(newState);
-                DouyuPlusConfig.setEnabled(activity, DouyuPlusConfig.KEY_DEBUG_MODE, newState);
-                if (newState) {
-                    TestRunner.startLogCollectorIfNeeded();
-                }
-            }
-        });
-
-        parent.addView(switchRow);
-
-        View divider1 = new View(activity);
-        divider1.setBackgroundColor(Color.parseColor("#EEEEEE"));
-        parent.addView(divider1, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
-
-        // 13b. 一键复制调试日志到剪贴板
-        LinearLayout copyRow = new LinearLayout(activity);
-        copyRow.setOrientation(LinearLayout.HORIZONTAL);
-        copyRow.setGravity(Gravity.CENTER_VERTICAL);
-        copyRow.setPadding(0, (int) (10 * density), 0, (int) (10 * density));
-        copyRow.setClickable(true);
-        copyRow.setFocusable(true);
-
-        LinearLayout copyTextCol = new LinearLayout(activity);
-        copyTextCol.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams copyTextLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
-        copyTextLp.rightMargin = (int) (12 * density);
-
-        TextView copyTitle = new TextView(activity);
-        copyTitle.setText("导出调试日志");
-        copyTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        copyTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        copyTitle.setTextColor(Color.parseColor("#222222"));
-        copyTextCol.addView(copyTitle);
-
-        TextView copyDesc = new TextView(activity);
-        copyDesc.setText("将当前设备信息、功能开关状态及捕获到的模块运行日志复制到剪贴板");
-        copyDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        copyDesc.setTextColor(Color.parseColor("#777777"));
-        copyDesc.setPadding(0, (int) (3 * density), 0, 0);
-        copyTextCol.addView(copyDesc);
-
-        copyRow.addView(copyTextCol, copyTextLp);
-
-        TextView actionTv = new TextView(activity);
-        actionTv.setText("复制到剪贴板 >");
-        actionTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        actionTv.setTextColor(Color.parseColor("#FF5D23"));
-        copyRow.addView(actionTv);
-
-        copyRow.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                TestRunner.copyDebugLogsToClipboard(activity);
-            }
-        });
-
-        parent.addView(copyRow);
-    }
-
-    private static void restartApp(Activity activity) {
-        try {
-            android.content.Intent intent = activity.getPackageManager()
-                    .getLaunchIntentForPackage(activity.getPackageName());
-            if (intent != null) {
-                intent.addFlags(android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
-                        | android.content.Intent.FLAG_ACTIVITY_NEW_TASK
-                        | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK);
-                activity.startActivity(intent);
-            }
-            android.os.Process.killProcess(android.os.Process.myPid());
-        } catch (Throwable ignored) {}
     }
 }

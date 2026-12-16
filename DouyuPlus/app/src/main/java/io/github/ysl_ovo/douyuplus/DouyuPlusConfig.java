@@ -14,6 +14,22 @@ public class DouyuPlusConfig {
     public static final String KEY_DANMU_CLEAN = "enable_danmu_clean";
     public static final String KEY_DANMU_SUFFIX = "enable_danmu_suffix";
     public static final String KEY_DANMU_MERGE = "enable_danmu_merge";
+    public static final String KEY_DANMU_MERGE_SUB_SCALE = "danmu_merge_sub_scale";
+    public static final String KEY_DANMU_MERGE_EXPAND_FACTOR = "danmu_merge_expand_factor";
+    public static final String KEY_DANMU_MERGE_DISTANCE_RATIO = "danmu_merge_distance_ratio";
+    public static final int MIN_DANMU_MERGE_SUB_SCALE = 40;
+    public static final int MAX_DANMU_MERGE_SUB_SCALE = 120;
+    public static final int DEFAULT_DANMU_MERGE_SUB_SCALE = 75;
+    public static final int MIN_DANMU_MERGE_EXPAND_FACTOR = 0;
+    public static final int MAX_DANMU_MERGE_EXPAND_FACTOR = 200;
+    public static final int DEFAULT_DANMU_MERGE_EXPAND_FACTOR = 100;
+    public static final int MIN_DANMU_MERGE_DISTANCE_RATIO = 10;
+    public static final int MAX_DANMU_MERGE_DISTANCE_RATIO = 100;
+    public static final int DEFAULT_DANMU_MERGE_DISTANCE_RATIO = 75;
+
+    private static volatile int sCachedDanmuMergeSubScale = -1;
+    private static volatile int sCachedDanmuMergeExpandFactor = -1;
+    private static volatile int sCachedDanmuMergeDistanceRatio = -1;
     public static final String KEY_ADD_ONE_NO_CD = "enable_add_one_no_cd";
     public static final String KEY_PERFORMANCE = "enable_performance";
     public static final String KEY_AI_STRENGTHEN = "enable_ai_strengthen";
@@ -111,6 +127,103 @@ public class DouyuPlusConfig {
 
     public static boolean isDanmuMergeEnabled() {
         return isEnabled(KEY_DANMU_MERGE, true);
+    }
+
+    private static int clampInt(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
+    public static int getDanmuMergeSubScale() {
+        int cached = sCachedDanmuMergeSubScale;
+        if (cached >= 0) {
+            return cached;
+        }
+        return getDanmuMergeSubScale(null);
+    }
+
+    public static int getDanmuMergeSubScale(Context context) {
+        int cached = sCachedDanmuMergeSubScale;
+        if (cached >= 0) {
+            return cached;
+        }
+        SharedPreferences prefs = getPrefs(context);
+        int raw = prefs != null ? prefs.getInt(KEY_DANMU_MERGE_SUB_SCALE, DEFAULT_DANMU_MERGE_SUB_SCALE) : DEFAULT_DANMU_MERGE_SUB_SCALE;
+        int val = clampInt(raw, MIN_DANMU_MERGE_SUB_SCALE, MAX_DANMU_MERGE_SUB_SCALE);
+        if (prefs != null) {
+            sCachedDanmuMergeSubScale = val;
+        }
+        return val;
+    }
+
+    public static void setDanmuMergeSubScale(Context context, int percent) {
+        int val = clampInt(percent, MIN_DANMU_MERGE_SUB_SCALE, MAX_DANMU_MERGE_SUB_SCALE);
+        sCachedDanmuMergeSubScale = val;
+        SharedPreferences prefs = getPrefs(context);
+        if (prefs != null) {
+            prefs.edit().putInt(KEY_DANMU_MERGE_SUB_SCALE, val).apply();
+        }
+    }
+
+    public static int getDanmuMergeExpandFactor() {
+        int cached = sCachedDanmuMergeExpandFactor;
+        if (cached >= 0) {
+            return cached;
+        }
+        return getDanmuMergeExpandFactor(null);
+    }
+
+    public static int getDanmuMergeExpandFactor(Context context) {
+        int cached = sCachedDanmuMergeExpandFactor;
+        if (cached >= 0) {
+            return cached;
+        }
+        SharedPreferences prefs = getPrefs(context);
+        int raw = prefs != null ? prefs.getInt(KEY_DANMU_MERGE_EXPAND_FACTOR, DEFAULT_DANMU_MERGE_EXPAND_FACTOR) : DEFAULT_DANMU_MERGE_EXPAND_FACTOR;
+        int val = clampInt(raw, MIN_DANMU_MERGE_EXPAND_FACTOR, MAX_DANMU_MERGE_EXPAND_FACTOR);
+        if (prefs != null) {
+            sCachedDanmuMergeExpandFactor = val;
+        }
+        return val;
+    }
+
+    public static void setDanmuMergeExpandFactor(Context context, int percent) {
+        int val = clampInt(percent, MIN_DANMU_MERGE_EXPAND_FACTOR, MAX_DANMU_MERGE_EXPAND_FACTOR);
+        sCachedDanmuMergeExpandFactor = val;
+        SharedPreferences prefs = getPrefs(context);
+        if (prefs != null) {
+            prefs.edit().putInt(KEY_DANMU_MERGE_EXPAND_FACTOR, val).apply();
+        }
+    }
+
+    public static int getDanmuMergeDistanceRatio() {
+        int cached = sCachedDanmuMergeDistanceRatio;
+        if (cached >= 0) {
+            return cached;
+        }
+        return getDanmuMergeDistanceRatio(null);
+    }
+
+    public static int getDanmuMergeDistanceRatio(Context context) {
+        int cached = sCachedDanmuMergeDistanceRatio;
+        if (cached >= 0) {
+            return cached;
+        }
+        SharedPreferences prefs = getPrefs(context);
+        int raw = prefs != null ? prefs.getInt(KEY_DANMU_MERGE_DISTANCE_RATIO, DEFAULT_DANMU_MERGE_DISTANCE_RATIO) : DEFAULT_DANMU_MERGE_DISTANCE_RATIO;
+        int val = clampInt(raw, MIN_DANMU_MERGE_DISTANCE_RATIO, MAX_DANMU_MERGE_DISTANCE_RATIO);
+        if (prefs != null) {
+            sCachedDanmuMergeDistanceRatio = val;
+        }
+        return val;
+    }
+
+    public static void setDanmuMergeDistanceRatio(Context context, int percent) {
+        int val = clampInt(percent, MIN_DANMU_MERGE_DISTANCE_RATIO, MAX_DANMU_MERGE_DISTANCE_RATIO);
+        sCachedDanmuMergeDistanceRatio = val;
+        SharedPreferences prefs = getPrefs(context);
+        if (prefs != null) {
+            prefs.edit().putInt(KEY_DANMU_MERGE_DISTANCE_RATIO, val).apply();
+        }
     }
 
     public static boolean isAddOneNoCdEnabled() {

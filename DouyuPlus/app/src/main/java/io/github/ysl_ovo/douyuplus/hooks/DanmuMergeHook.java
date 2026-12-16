@@ -1,12 +1,25 @@
 package io.github.ysl_ovo.douyuplus.hooks;
 
+import android.content.Context;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.os.Build;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextPaint;
 import android.text.style.MetricAffectingSpan;
 import android.text.style.StyleSpan;
 import android.util.Log;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.LinearLayout;
+import android.widget.SeekBar;
+import android.widget.TextView;
+import io.github.ysl_ovo.douyuplus.DouyuLog;
 import io.github.ysl_ovo.douyuplus.DouyuPlusConfig;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -40,6 +53,12 @@ public class DanmuMergeHook {
 
     // 附加到 BaseDanmaku 实例上的关联字段名
     private static final String KEY_MERGE_ENTRY = "douyuplus_merge_entry";
+    // 原生弹幕设置抽屉中注入的「连击下标」滑块行标记与控件 ID
+    private static final String TAG_NATIVE_SUB_SCALE_ROW = "douyuplus_native_sub_scale_row";
+    private static final String TAG_NATIVE_SUB_SCALE_SEEK = "douyuplus_native_sub_scale_seek";
+    private static final String TAG_NATIVE_SUB_SCALE_VALUE = "douyuplus_native_sub_scale_value";
+    private static final int NATIVE_DANMU_SIZE_SEEK_ID = 2131372197; // 0x7f0a28a5
+    private static final int SUB_SCALE_STEP = 5;
 
     // 缓存活跃的弹幕条目：Key = roomId_type_cleanText -> MergeEntry
     private static final Map<String, MergeEntry> sActiveDanmakuMap = new ConcurrentHashMap<>();
@@ -466,23 +485,30 @@ public class DanmuMergeHook {
                                     } catch (Throwable ignored) {}
                                 }
 
-                                float mainScale = Math.min(1.80f, 1.0f + 0.10f * (targetCount - 1));
-                                float subScale = Math.min(1.40f, 0.75f + 0.08f * (targetCount - 2));
-                                float shiftRatio = Math.max(0.06f, 0.20f - 0.02f * (targetCount - 2));
+                                float expandFactor = DouyuPlusConfig.getDanmuMergeExpandFactor() / 100.0f;
+                                float subRatio = DouyuPlusConfig.getDanmuMergeSubScale() / 100.0f;
+                                float maxMainScale = 1.0f + 0.80f * expandFactor;
+                                float mainScale = Math.min(maxMainScale, 1.0f + 0.10f * expandFactor * (targetCount - 1));
+                                float subScale = mainScale * subRatio;
+                                float shiftRatio = subRatio < 1.0f
+                                        ? Math.max(0.04f, Math.min(0.24f, (1.0f - subRatio) * 0.45f))
+                                        : 0.0f;
 
-                                // 底边防越界限制：如果弹幕靠近显示区域底部，限制放大倍数以免 y + paintHeight > dispHeight 被跳过不画
+                                // 底边防越界限制：如果弹幕靠近显示区域底部，按同比例限制正文与下标放大倍数以免 y + paintHeight > dispHeight 被跳过不画
                                 try {
                                     int dispHeight = (int) XposedHelpers.callMethod(displayer, "getHeight");
                                     float top = (float) XposedHelpers.callMethod(danmaku, "getTop");
                                     if (dispHeight > 0 && top >= 0.0f && entry.basePaintHeight > 0.0f) {
                                         float maxAvailH = dispHeight - top;
                                         float maxSafeScale = maxAvailH / entry.basePaintHeight;
-                                        if (maxSafeScale >= 1.0f && mainScale > maxSafeScale) {
-                                            mainScale = maxSafeScale;
-                                            subScale = Math.min(subScale, mainScale);
+                                        float peakScale = Math.max(mainScale, subScale);
+                                        if (maxSafeScale >= 1.0f && peakScale > maxSafeScale) {
+                                            float clampRatio = maxSafeScale / peakScale;
+                                            mainScale *= clampRatio;
+                                            subScale *= clampRatio;
                                         } else if (maxSafeScale < 1.0f) {
                                             mainScale = 1.0f;
-                                            subScale = Math.min(subScale, 0.85f);
+                                            subScale = Math.min(subScale, 1.0f);
                                         }
                                     }
                                 } catch (Throwable ignored) {}
@@ -504,7 +530,7 @@ public class DanmuMergeHook {
                                 } catch (Throwable ignored) {}
 
                                 entry.appliedCount = targetCount;
-                                param.setObjectExtra("applied_scale", Float.valueOf(mainScale));
+                                param.setObjectExtra("applied_scale", Float.valueOf(Math.max(mainScale, subScale)));
                             }
                         }
 
@@ -617,7 +643,315 @@ public class DanmuMergeHook {
             Log.w(TAG, "Failed to hook R2LDanmaku.measure", t);
         }
 
-        Log.i(TAG, "Hooked DanmuMerge (" + hookedTargets + "/6 targets)");
+        // 5. Hook 斗鱼原生横屏弹幕设置抽屉 (LPDanmuSettingsPanelView)，在「弹幕字号」下方注入「连击下标」滑块
+        if (hookNativeDanmuSettingsPanel(lpparam)) {
+            hookedTargets++;
+        }
+
+        Log.i(TAG, "Hooked DanmuMerge (" + hookedTargets + "/7 targets)");
+    }
+
+    /**
+     * 触发当前屏幕上已合并弹幕按最新下标/膨胀参数原地重测重绘（实现滑块拖动即见效）
+     */
+    public static void refreshActiveMergedDanmaku() {
+        for (MergeEntry entry : sActiveDanmakuMap.values()) {
+            if (entry == null || entry.count < 2) {
+                continue;
+            }
+            Object danmaku = entry.danmakuRef.get();
+            if (danmaku == null) {
+                continue;
+            }
+            entry.appliedCount = -1;
+            try {
+                XposedHelpers.setIntField(danmaku, "measureResetFlag", -1);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static boolean hookNativeDanmuSettingsPanel(XC_LoadPackage.LoadPackageParam lpparam) {
+        try {
+            Class<?> panelCls = XposedHelpers.findClass(
+                    "com.douyu.live.p.landsettings.mvp.view.LPDanmuSettingsPanelView",
+                    lpparam.classLoader
+            );
+            XC_MethodHook injectHook = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    if (param.thisObject instanceof View) {
+                        ensureNativeSubScaleSlider((View) param.thisObject);
+                    }
+                }
+            };
+
+            // 监听初始化（Dd / z0）与每次展开（onAttachedToWindow）
+            for (Method m : panelCls.getDeclaredMethods()) {
+                String name = m.getName();
+                if ("Dd".equals(name) || "z0".equals(name) || "onAttachedToWindow".equals(name)) {
+                    XposedBridge.hookMethod(m, injectHook);
+                }
+            }
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to hook LPDanmuSettingsPanelView", t);
+            return false;
+        }
+    }
+
+    private static void ensureNativeSubScaleSlider(View panelView) {
+        if (panelView == null) return;
+        try {
+            View existingRow = panelView.findViewWithTag(TAG_NATIVE_SUB_SCALE_ROW);
+            if (existingRow != null) {
+                syncNativeSubScaleRow(existingRow);
+                return;
+            }
+
+            SeekBar sizeSeek = null;
+            try {
+                Object fieldObj = XposedHelpers.getObjectField(panelView, "f");
+                if (fieldObj instanceof SeekBar) {
+                    sizeSeek = (SeekBar) fieldObj;
+                }
+            } catch (Throwable ignored) {}
+            if (sizeSeek == null) {
+                View found = panelView.findViewById(NATIVE_DANMU_SIZE_SEEK_ID);
+                if (found instanceof SeekBar) {
+                    sizeSeek = (SeekBar) found;
+                }
+            }
+            if (sizeSeek == null || !(sizeSeek.getParent() instanceof LinearLayout)) {
+                return;
+            }
+
+            LinearLayout sizeRow = (LinearLayout) sizeSeek.getParent();
+            if (!(sizeRow.getParent() instanceof LinearLayout)) {
+                return;
+            }
+            LinearLayout listContainer = (LinearLayout) sizeRow.getParent();
+            if (listContainer.getOrientation() != LinearLayout.VERTICAL) {
+                return;
+            }
+
+            TextView origLabelTv = null;
+            TextView origValueTv = null;
+            int seekIdx = sizeRow.indexOfChild(sizeSeek);
+            for (int i = 0; i < sizeRow.getChildCount(); i++) {
+                View child = sizeRow.getChildAt(i);
+                if (child instanceof TextView) {
+                    if (i < seekIdx && origLabelTv == null) {
+                        origLabelTv = (TextView) child;
+                    } else if (i > seekIdx && origValueTv == null) {
+                        origValueTv = (TextView) child;
+                    }
+                }
+            }
+
+            Context ctx = panelView.getContext();
+            DouyuPlusConfig.init(ctx);
+            float density = ctx.getResources().getDisplayMetrics().density;
+
+            LinearLayout row = new LinearLayout(ctx);
+            row.setTag(TAG_NATIVE_SUB_SCALE_ROW);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(sizeRow.getGravity() != 0 ? sizeRow.getGravity() : Gravity.CENTER_VERTICAL);
+            row.setPadding(
+                    sizeRow.getPaddingLeft(),
+                    sizeRow.getPaddingTop(),
+                    sizeRow.getPaddingRight(),
+                    sizeRow.getPaddingBottom()
+            );
+
+            LinearLayout.LayoutParams rowLp = cloneLinearLayoutParams(
+                    sizeRow.getLayoutParams(),
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            row.setLayoutParams(rowLp);
+
+            // 左侧标题：保持与「弹幕速度」「不透明度」「弹幕字号」完全一致的四字对齐与样式
+            TextView labelTv = new TextView(ctx);
+            labelTv.setText("连击下标");
+            copyTextViewStyle(origLabelTv, labelTv, 14f, Color.WHITE);
+            LinearLayout.LayoutParams labelLp = cloneLinearLayoutParams(
+                    origLabelTv != null ? origLabelTv.getLayoutParams() : null,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            if (origLabelTv == null) {
+                labelLp.setMarginEnd(Math.round(30f * density));
+            }
+            row.addView(labelTv, labelLp);
+
+            // 中间滑块：克隆原生 SeekBar 样式与布局参数
+            SeekBar subSeek = new SeekBar(ctx);
+            subSeek.setTag(TAG_NATIVE_SUB_SCALE_SEEK);
+            copySeekBarStyle(sizeSeek, subSeek);
+            int maxSteps = (DouyuPlusConfig.MAX_DANMU_MERGE_SUB_SCALE - DouyuPlusConfig.MIN_DANMU_MERGE_SUB_SCALE) / SUB_SCALE_STEP;
+            subSeek.setMax(maxSteps);
+            LinearLayout.LayoutParams seekLp = cloneLinearLayoutParams(
+                    sizeSeek.getLayoutParams(),
+                    0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            if (seekLp.width == 0 && seekLp.weight <= 0f) {
+                seekLp.weight = 1.0f;
+            }
+            row.addView(subSeek, seekLp);
+
+            // 右侧数值百分比：克隆原生数值 TextView 样式与布局参数
+            final TextView valueTv = new TextView(ctx);
+            valueTv.setTag(TAG_NATIVE_SUB_SCALE_VALUE);
+            copyTextViewStyle(origValueTv, valueTv, 13f, Color.WHITE);
+            LinearLayout.LayoutParams valueLp = cloneLinearLayoutParams(
+                    origValueTv != null ? origValueTv.getLayoutParams() : null,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            row.addView(valueTv, valueLp);
+
+            subSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override
+                public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                    int percent = DouyuPlusConfig.MIN_DANMU_MERGE_SUB_SCALE + progress * SUB_SCALE_STEP;
+                    valueTv.setText(percent + "%");
+                    if (fromUser) {
+                        DouyuPlusConfig.setDanmuMergeSubScale(seekBar.getContext(), percent);
+                        refreshActiveMergedDanmaku();
+                    }
+                }
+
+                @Override
+                public void onStartTrackingTouch(SeekBar seekBar) {}
+
+                @Override
+                public void onStopTrackingTouch(SeekBar seekBar) {}
+            });
+
+            syncNativeSubScaleRow(row);
+            int sizeRowIndex = listContainer.indexOfChild(sizeRow);
+            listContainer.addView(row, sizeRowIndex >= 0 ? sizeRowIndex + 1 : listContainer.getChildCount());
+            DouyuLog.d(TAG, "Injected native combo subscript SeekBar into LPDanmuSettingsPanelView");
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to inject native sub-scale slider", t);
+        }
+    }
+
+    private static void syncNativeSubScaleRow(View row) {
+        if (row == null) return;
+        boolean enabled = DouyuPlusConfig.isDanmuMergeEnabled();
+        row.setVisibility(enabled ? View.VISIBLE : View.GONE);
+        if (!enabled) return;
+
+        int percent = DouyuPlusConfig.getDanmuMergeSubScale(row.getContext());
+        int progress = Math.round((percent - DouyuPlusConfig.MIN_DANMU_MERGE_SUB_SCALE) / (float) SUB_SCALE_STEP);
+        View seekView = row.findViewWithTag(TAG_NATIVE_SUB_SCALE_SEEK);
+        if (seekView instanceof SeekBar) {
+            SeekBar sb = (SeekBar) seekView;
+            int clampedProgress = Math.max(0, Math.min(sb.getMax(), progress));
+            if (sb.getProgress() != clampedProgress) {
+                sb.setProgress(clampedProgress);
+            }
+        }
+        View valView = row.findViewWithTag(TAG_NATIVE_SUB_SCALE_VALUE);
+        if (valView instanceof TextView) {
+            ((TextView) valView).setText(percent + "%");
+        }
+    }
+
+    private static LinearLayout.LayoutParams cloneLinearLayoutParams(
+            ViewGroup.LayoutParams src,
+            int fallbackWidth,
+            int fallbackHeight
+    ) {
+        LinearLayout.LayoutParams lp;
+        if (src instanceof LinearLayout.LayoutParams) {
+            LinearLayout.LayoutParams s = (LinearLayout.LayoutParams) src;
+            lp = new LinearLayout.LayoutParams(s.width, s.height, s.weight);
+            lp.gravity = s.gravity;
+        } else if (src != null) {
+            lp = new LinearLayout.LayoutParams(src.width, src.height);
+        } else {
+            lp = new LinearLayout.LayoutParams(fallbackWidth, fallbackHeight);
+        }
+        if (src instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams m = (ViewGroup.MarginLayoutParams) src;
+            lp.setMargins(m.leftMargin, m.topMargin, m.rightMargin, m.bottomMargin);
+            lp.setMarginStart(m.getMarginStart());
+            lp.setMarginEnd(m.getMarginEnd());
+        }
+        return lp;
+    }
+
+    private static void copyTextViewStyle(TextView src, TextView dst, float fallbackSp, int fallbackColor) {
+        if (src != null) {
+            dst.setTextSize(TypedValue.COMPLEX_UNIT_PX, src.getTextSize());
+            dst.setTextColor(src.getTextColors());
+            dst.setTypeface(src.getTypeface());
+            dst.setGravity(src.getGravity());
+            dst.setSingleLine(true);
+            dst.setIncludeFontPadding(src.getIncludeFontPadding());
+            dst.setPaddingRelative(
+                    src.getPaddingStart(),
+                    src.getPaddingTop(),
+                    src.getPaddingEnd(),
+                    src.getPaddingBottom()
+            );
+            if (src.getMinWidth() > 0) {
+                dst.setMinWidth(src.getMinWidth());
+            }
+        } else {
+            dst.setTextSize(TypedValue.COMPLEX_UNIT_SP, fallbackSp);
+            dst.setTextColor(fallbackColor);
+            dst.setSingleLine(true);
+        }
+    }
+
+    private static void copySeekBarStyle(SeekBar src, SeekBar dst) {
+        if (src == null) return;
+        dst.setPaddingRelative(
+                src.getPaddingStart(),
+                src.getPaddingTop(),
+                src.getPaddingEnd(),
+                src.getPaddingBottom()
+        );
+        dst.setSplitTrack(src.getSplitTrack());
+        dst.setThumbOffset(src.getThumbOffset());
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (src.getMinHeight() > 0) {
+                dst.setMinHeight(src.getMinHeight());
+            }
+            if (src.getMaxHeight() > 0) {
+                dst.setMaxHeight(src.getMaxHeight());
+            }
+        }
+        boolean copiedDrawable = false;
+        Drawable origProg = src.getProgressDrawable();
+        if (origProg != null && origProg.getConstantState() != null) {
+            dst.setProgressDrawable(origProg.getConstantState().newDrawable(src.getResources()).mutate());
+            copiedDrawable = true;
+        }
+        Drawable origThumb = src.getThumb();
+        if (origThumb != null && origThumb.getConstantState() != null) {
+            dst.setThumb(origThumb.getConstantState().newDrawable(src.getResources()).mutate());
+            copiedDrawable = true;
+        }
+        if (src.getProgressTintList() != null) {
+            dst.setProgressTintList(src.getProgressTintList());
+        } else if (!copiedDrawable) {
+            dst.setProgressTintList(ColorStateList.valueOf(0xFFFF5D23));
+        }
+        if (src.getProgressBackgroundTintList() != null) {
+            dst.setProgressBackgroundTintList(src.getProgressBackgroundTintList());
+        } else if (!copiedDrawable) {
+            dst.setProgressBackgroundTintList(ColorStateList.valueOf(0x55FFFFFF));
+        }
+        if (src.getThumbTintList() != null) {
+            dst.setThumbTintList(src.getThumbTintList());
+        } else if (!copiedDrawable) {
+            dst.setThumbTintList(ColorStateList.valueOf(0xFFFF5D23));
+        }
     }
 
     /**
@@ -699,8 +1033,9 @@ public class DanmuMergeHook {
                     return false;
                 }
 
-                if (prevDanmaku != null && (now - existing.createTime <= MERGE_WINDOW_MS)) {
+                if (prevDanmaku != null && (now - existing.createTime <= MAX_ALLOWED_DURATION)) {
                     boolean canMerge = true;
+                    int distanceRatioPercent = DouyuPlusConfig.getDanmuMergeDistanceRatio();
                     try {
                         boolean isTimeOut = (boolean) XposedHelpers.callMethod(prevDanmaku, "isTimeOut");
                         boolean isFiltered = (boolean) XposedHelpers.callMethod(prevDanmaku, "isFiltered");
@@ -709,6 +1044,32 @@ public class DanmuMergeHook {
                         // 若首条弹幕已超时、已被过滤器丢弃、已滑出屏幕，或入队超过 600ms 仍未上屏显示，则不再合并进该弹幕
                         if (isTimeOut || isFiltered || (now - existing.createTime > 600L && (!isShown || isOutside))) {
                             canMerge = false;
+                        }
+                        // 按设定的「弹幕合并路程比例」判断首条弹幕是否已超过允许合并的滑行进度
+                        if (canMerge && distanceRatioPercent < 100) {
+                            boolean checkedByProgress = false;
+                            try {
+                                Object timer = XposedHelpers.getObjectField(prevDanmaku, "mTimer");
+                                Object durObj = XposedHelpers.getObjectField(prevDanmaku, "duration");
+                                if (timer != null && durObj != null) {
+                                    long currTimer = XposedHelpers.getLongField(timer, "currMillisecond");
+                                    long realTime = (long) XposedHelpers.callMethod(prevDanmaku, "getActualTime");
+                                    long durVal = XposedHelpers.getLongField(durObj, "value");
+                                    if (durVal > 0L) {
+                                        long elapsed = currTimer - realTime;
+                                        checkedByProgress = true;
+                                        if (elapsed > (long) (durVal * (distanceRatioPercent / 100.0f))) {
+                                            canMerge = false;
+                                        }
+                                    }
+                                }
+                            } catch (Throwable ignored) {}
+                            if (!checkedByProgress) {
+                                long fallbackWindow = (long) (MERGE_WINDOW_MS * (distanceRatioPercent / 75.0f));
+                                if (now - existing.createTime > fallbackWindow) {
+                                    canMerge = false;
+                                }
+                            }
                         }
                     } catch (Throwable ignored) {}
 
@@ -815,7 +1176,7 @@ public class DanmuMergeHook {
         while (it.hasNext()) {
             Map.Entry<String, MergeEntry> entry = it.next();
             MergeEntry val = entry.getValue();
-            if (val == null || (now - val.createTime > MERGE_WINDOW_MS) || val.danmakuRef.get() == null) {
+            if (val == null || (now - val.createTime > MAX_ALLOWED_DURATION) || val.danmakuRef.get() == null) {
                 it.remove();
             }
         }

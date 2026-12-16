@@ -423,20 +423,56 @@ public class HomeTabHook {
     }
 
     private static void switchToLiveSubTab(Class<?> myFollowTabCls, Object fragment) {
+        if (fragment == null) return;
         try {
+            // 生命周期守卫：防止 postDelayed(50L) 触发时 Fragment 已 detach 或视图已销毁
+            try {
+                Object added = XposedHelpers.callMethod(fragment, "isAdded");
+                if (added instanceof Boolean && !((Boolean) added)) {
+                    return;
+                }
+                Object view = XposedHelpers.callMethod(fragment, "getView");
+                if (view == null) {
+                    return;
+                }
+            } catch (Throwable ignored) {}
+
+            Object tabLayout = null;
+            Object viewPager = null;
             for (Field f : myFollowTabCls.getDeclaredFields()) {
-                if (f.getType().getName().contains("SlidingTabLayout")) {
+                String typeName = f.getType().getName();
+                if (tabLayout == null && typeName.contains("SlidingTabLayout")) {
                     f.setAccessible(true);
-                    Object tl = f.get(fragment);
-                    if (tl != null) {
-                        XposedHelpers.callMethod(tl, "setCurrentTab", 1);
-                    }
-                } else if (f.getType().getName().contains("ViewPager")) {
+                    tabLayout = f.get(fragment);
+                } else if (viewPager == null && typeName.contains("ViewPager")) {
                     f.setAccessible(true);
-                    Object vp = f.get(fragment);
-                    if (vp != null) {
-                        XposedHelpers.callMethod(vp, "setCurrentItem", 1, false);
+                    viewPager = f.get(fragment);
+                }
+            }
+
+            // 幂等检查：若 ViewPager 已经在目标页 (1)，仅在指示器不同步时补齐，避免重复切换引发竞态
+            if (viewPager != null) {
+                int curItem = -1;
+                try {
+                    Object curObj = XposedHelpers.callMethod(viewPager, "getCurrentItem");
+                    if (curObj instanceof Integer) {
+                        curItem = (Integer) curObj;
                     }
+                } catch (Throwable ignored) {}
+                if (curItem != 1) {
+                    XposedHelpers.callMethod(viewPager, "setCurrentItem", 1, false);
+                }
+            }
+            if (tabLayout != null) {
+                int curTab = -1;
+                try {
+                    Object curTabObj = XposedHelpers.callMethod(tabLayout, "getCurrentTab");
+                    if (curTabObj instanceof Integer) {
+                        curTab = (Integer) curTabObj;
+                    }
+                } catch (Throwable ignored) {}
+                if (curTab != 1) {
+                    XposedHelpers.callMethod(tabLayout, "setCurrentTab", 1);
                 }
             }
         } catch (Throwable ignored) {}

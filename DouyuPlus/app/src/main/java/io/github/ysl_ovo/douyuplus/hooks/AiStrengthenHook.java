@@ -37,6 +37,8 @@ public class AiStrengthenHook {
     // 运行时 libdyplayer.so 内存补丁状态 (true=已修补/底包自带修补, false=原版未修补需回退 0~100 范围)
     private static volatile boolean sSoPatchChecked = false;
     private static volatile boolean sSoPatchedSuccess = false;
+    // 预热缓存的修补版 libdyplayer.so 绝对路径，供 findLibrary 无锁快路径直接返回
+    private static volatile String sCachedPatchedSoPath = null;
 
     // 标记用户是否在当前会话中主动手动关闭了增强
     private static volatile boolean sUserManuallyDisabled = false;
@@ -254,8 +256,23 @@ public class AiStrengthenHook {
 
         // 5. 底层渲染层直通与参数即时联动 (突破 2K 分辨率帧阻断与参数锁)
         try {
-            // 5.0 拦截 BaseDexClassLoader.findLibrary("dyplayer")：
-            // 自动检测底包 libdyplayer.so 是否已包含 SGSR+CAS 补丁；若为未修补官方原包 (LSPosed 模式)，自动生成修补版 SO 供加载
+            // 5.0a 启动后台低优先级线程预热修补版 libdyplayer.so，避免在 BaseDexClassLoader.findLibrary 持锁链路内触发同步 IO/反射
+            try {
+                Thread prewarmThread = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            preparePatchedLibDyPlayer(null);
+                        } catch (Throwable ignored) {}
+                    }
+                }, "DouyuPlus-SoPrewarm");
+                prewarmThread.setDaemon(true);
+                prewarmThread.setPriority(Thread.MIN_PRIORITY);
+                prewarmThread.start();
+            } catch (Throwable ignored) {}
+
+            // 5.0b 拦截 BaseDexClassLoader.findLibrary("dyplayer")：
+            // 优先走无锁 volatile 快路径；仅在首次安装且后台尚未预热完成时回退同步准备
             try {
                 XposedHelpers.findAndHookMethod(
                         dalvik.system.BaseDexClassLoader.class,
@@ -265,6 +282,11 @@ public class AiStrengthenHook {
                             @Override
                             protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                                 if ("dyplayer".equals(param.args[0])) {
+                                    String cachedPath = sCachedPatchedSoPath;
+                                    if (cachedPath != null) {
+                                        param.setResult(cachedPath);
+                                        return;
+                                    }
                                     String origPath = (String) param.getResult();
                                     String patchedPath = preparePatchedLibDyPlayer(origPath);
                                     if (patchedPath != null && !patchedPath.equals(origPath)) {
@@ -746,6 +768,9 @@ public class AiStrengthenHook {
      * 纯 Xposed/LSPosed 模式动态修补加载 libdyplayer.so（无需离线修改 APK 内置 SO，LSPosed 与 NPatch 一套通用）
      */
     private static synchronized String preparePatchedLibDyPlayer(String origPath) {
+        if (sCachedPatchedSoPath != null) {
+            return sCachedPatchedSoPath;
+        }
         try {
             android.app.Application app = (android.app.Application) Class.forName("android.app.ActivityThread")
                     .getMethod("currentApplication").invoke(null);
@@ -767,7 +792,8 @@ public class AiStrengthenHook {
             if (outFile.exists() && outFile.length() > 0x11a100) {
                 sSoPatchChecked = true;
                 sSoPatchedSuccess = true;
-                return outFile.getAbsolutePath();
+                sCachedPatchedSoPath = outFile.getAbsolutePath();
+                return sCachedPatchedSoPath;
             }
 
             // 清理历史版本的旧修补缓存，防止占用空间或误用旧 SO
@@ -806,18 +832,39 @@ public class AiStrengthenHook {
                     rawSo[fsStart + i] = i < shaderBytes.length ? shaderBytes[i] : 0;
                 }
 
-                if (outFile.exists()) {
-                    outFile.setWritable(true);
+                java.io.File tmpFile = new java.io.File(cacheDir, targetFileName + ".tmp");
+                if (tmpFile.exists()) {
+                    tmpFile.setWritable(true);
+                    tmpFile.delete();
                 }
-                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(outFile)) {
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(tmpFile)) {
                     fos.write(rawSo);
                 }
-                outFile.setReadable(true, false);
-                outFile.setExecutable(true, false);
-                outFile.setWritable(false); // 符合 Android 14+ W^X 动态库只读安全要求
+                tmpFile.setReadable(true, false);
+                tmpFile.setExecutable(true, false);
+                tmpFile.setWritable(false); // 符合 Android 14+ W^X 动态库只读安全要求
+
+                if (outFile.exists()) {
+                    outFile.setWritable(true);
+                    outFile.delete();
+                }
+                if (!tmpFile.renameTo(outFile)) {
+                    // 回退直接写入目标文件
+                    try (java.io.FileOutputStream fos = new java.io.FileOutputStream(outFile)) {
+                        fos.write(rawSo);
+                    }
+                    outFile.setReadable(true, false);
+                    outFile.setExecutable(true, false);
+                    outFile.setWritable(false);
+                    try {
+                        tmpFile.setWritable(true);
+                        tmpFile.delete();
+                    } catch (Throwable ignored) {}
+                }
                 sSoPatchedSuccess = true;
-                Log.i(TAG, "✓ Dynamically patched and redirected libdyplayer.so -> " + outFile.getAbsolutePath());
-                return outFile.getAbsolutePath();
+                sCachedPatchedSoPath = outFile.getAbsolutePath();
+                Log.i(TAG, "✓ Dynamically patched and redirected libdyplayer.so -> " + sCachedPatchedSoPath);
+                return sCachedPatchedSoPath;
             }
         } catch (Throwable t) {
             Log.w(TAG, "preparePatchedLibDyPlayer warning", t);
