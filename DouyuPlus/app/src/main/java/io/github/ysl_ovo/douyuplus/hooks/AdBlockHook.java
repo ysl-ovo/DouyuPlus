@@ -632,11 +632,39 @@ public class AdBlockHook {
         hookViewToGone(lpparam, "com.douyu.sdk.ad2.view.LandingPageDownloadWidgetView");
         hookViewToGone(lpparam, "com.douyu.sdk.ad2.view.LandingPageDownloadWidgetProgressBar");
         hookViewToGone(lpparam, "com.douyu.sdk.ad2.floating.ADFloatingContainer");
+        hookViewToGone(lpparam, "com.douyu.module.player.p.adfloatball.mp.MpNativeAdView");
         hookViewToGone(lpparam, "com.ptg.ptgapi.widget.PtgRoundLinearLayout");
         hookViewToGone(lpparam, "com.ptg.ptgapi.widget.PtgRoundFrameLayout");
         hookViewToGone(lpparam, "com.ptg.ptgapi.component.widgets.PtgConfirmBtn");
         hookViewToGone(lpparam, "com.ptg.ptgapi.component.videoplayer.NiceVideoPlayer");
         hookViewToGone(lpparam, "com.ptg.ptgapi.component.video.PtgVideoView");
+
+        // 5. 阻断直播间 MpNativeAd 加载并折叠其外层容器 mMpAdContainer，避免残留空白占位
+        try {
+            Class<?> mpNativeAdCls = XposedHelpers.findClassIfExists(
+                    "com.douyu.module.player.p.adfloatball.mp.MpNativeAd",
+                    lpparam.classLoader
+            );
+            if (mpNativeAdCls != null) {
+                for (Method m : mpNativeAdCls.getDeclaredMethods()) {
+                    if (m.getName().equals("h") && m.getParameterTypes().length == 5) {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                                try {
+                                    Object container = XposedHelpers.getObjectField(param.thisObject, "a");
+                                    if (container instanceof View) {
+                                        collapseAdView((View) container);
+                                    }
+                                } catch (Throwable ignored) {}
+                                param.setResult(null);
+                            }
+                        });
+                    }
+                }
+                sHookedRules++;
+            }
+        } catch (Throwable ignored) {}
     }
 
     /**
@@ -1131,6 +1159,28 @@ public class AdBlockHook {
         hookViewToGone(lpparam, "com.douyu.sdk.pendantframework.big.IEDotIndicator");
         hookViewToGone(lpparam, "com.douyu.module.player.p.pendant.BigPendantView");
         hookViewToGone(lpparam, "com.douyu.module.player.p.pendant.BigPendantWidget");
+        // 右下角 a_func_container 道具集市/带货推广大卡片（容易呈现为空白深灰卡片 + X 按钮占位）
+        hookViewToGone(lpparam, "com.douyu.module.player.p.propmarket.rambo.view.RamboPropMarketView");
+        hookViewToGone(lpparam, "com.douyu.module.player.p.propmarket.view.AbsPropMarketPendent");
+        hookViewToGone(lpparam, "com.douyu.module.player.p.propmarket.view.LandPropMarketPendent");
+        hookViewToGone(lpparam, "com.douyu.module.player.p.propmarket.view.PortPropMarketPendent");
+
+        // 拦截 RamboPropMarketNeuron 向 a_func_container 挂载道具推广卡片，彻底释放右下角占位与聊天区宽度
+        try {
+            Class<?> propMarketNeuronCls = XposedHelpers.findClassIfExists(
+                    "com.douyu.module.player.p.propmarket.rambo.RamboPropMarketNeuron",
+                    lpparam.classLoader
+            );
+            if (propMarketNeuronCls != null) {
+                for (Method m : propMarketNeuronCls.getDeclaredMethods()) {
+                    String name = m.getName();
+                    if ((name.equals("PE") || name.equals("SE") || name.equals("UE")) && m.getReturnType() == void.class) {
+                        XposedBridge.hookMethod(m, XC_MethodReplacement.DO_NOTHING);
+                    }
+                }
+                sHookedRules++;
+            }
+        } catch (Throwable ignored) {}
 
         // 拦截 BigPendantView 添加子视图和显示的方法 (d, e, f, g, setList, m, u)
         try {
@@ -1336,15 +1386,131 @@ public class AdBlockHook {
      * 3. 兜底视图检测：拦截折叠所有广告视图组件
      */
     private static void hookFeedAds(final XC_LoadPackage.LoadPackageParam lpparam) {
-        // 0. 阻断官方 AdFactory 生产任何广告 View
+        // 0. 阻断官方 AdFactory 生产任何广告 View，并在请求源头返回无广告错误码 (ErrorCode.b = 321001)
+        // 避免业务层拿到 AdBean 后提前创建外层占位容器或网格项，而 AdFactory.e 返回 null 导致空白广告占位
         try {
             Class<?> adFactoryCls = XposedHelpers.findClassIfExists("com.douyu.sdk.ad.common.AdFactory", lpparam.classLoader);
+            Class<?> adListCallbackCls = XposedHelpers.findClassIfExists("com.douyu.sdk.ad.callback.AdListCallback", lpparam.classLoader);
             if (adFactoryCls != null) {
+                Set<String> requestMethods = new HashSet<>(Arrays.asList("i", "j", "k", "y", "z"));
                 for (Method m : adFactoryCls.getDeclaredMethods()) {
-                    if (m.getName().equals("e")) {
+                    String mName = m.getName();
+                    if (mName.equals("e")) {
                         XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(null));
+                    } else if (adListCallbackCls != null && requestMethods.contains(mName)) {
+                        Class<?>[] pTypes = m.getParameterTypes();
+                        if (pTypes.length > 0 && adListCallbackCls.isAssignableFrom(pTypes[pTypes.length - 1])) {
+                            XposedBridge.hookMethod(m, new XC_MethodHook() {
+                                @Override
+                                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                                    Object cb = param.args[param.args.length - 1];
+                                    if (cb != null) {
+                                        try {
+                                            XposedHelpers.callMethod(cb, "a", 321001);
+                                        } catch (Throwable ignored) {}
+                                    }
+                                    param.setResult(null);
+                                }
+                            });
+                        }
                     }
                 }
+                sHookedRules++;
+            }
+        } catch (Throwable ignored) {}
+
+        // 0.2 阻断直播间官方广告总管理器 RoomAdManager.g，直接回调无广告 (null, false) 彻底消除直播间空白占位
+        try {
+            Class<?> roomAdMgrCls = XposedHelpers.findClassIfExists(
+                    "com.douyu.sdk.ad.douyu.room.RoomAdManager",
+                    lpparam.classLoader
+            );
+            if (roomAdMgrCls != null) {
+                for (Method m : roomAdMgrCls.getDeclaredMethods()) {
+                    if (m.getName().equals("g") && m.getParameterTypes().length == 7) {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                                Object cb = param.args[6];
+                                if (cb != null) {
+                                    try {
+                                        XposedHelpers.callMethod(cb, "a", (Object) null, false);
+                                    } catch (Throwable ignored) {}
+                                }
+                                param.setResult(null);
+                            }
+                        });
+                    }
+                }
+                sHookedRules++;
+            }
+        } catch (Throwable ignored) {}
+
+        // 0.5 【核心修复：关注页直播列表数据源层彻底禁用广告注入，保证双列网格紧密补位】
+        try {
+            Class<?> liveFollowVmCls = XposedHelpers.findClassIfExists(
+                    "com.douyu.module.follow.p.live.page.myfollow.tab.LiveFollowTabViewModel",
+                    lpparam.classLoader
+            );
+            if (liveFollowVmCls != null) {
+                XposedHelpers.findAndHookMethod(
+                        liveFollowVmCls,
+                        "h0",
+                        XC_MethodReplacement.returnConstant(java.util.Collections.emptyList())
+                );
+                sHookedRules++;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to hook LiveFollowTabViewModel.h0", t);
+        }
+
+        try {
+            Class<?> followAdPatchKtCls = XposedHelpers.findClassIfExists(
+                    "com.douyu.module.follow.p.live.biz.ad.FollowDataADPatchKt",
+                    lpparam.classLoader
+            );
+            if (followAdPatchKtCls != null) {
+                for (Method m : followAdPatchKtCls.getDeclaredMethods()) {
+                    if ((m.getName().equals("d") || m.getName().equals("j")) && m.getParameterTypes().length == 0) {
+                        XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(java.util.Collections.emptyList()));
+                    }
+                }
+                sHookedRules++;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to hook FollowDataADPatchKt", t);
+        }
+
+        try {
+            Class<?> liveFollowFragCls = XposedHelpers.findClassIfExists(
+                    "com.douyu.module.follow.p.live.page.myfollow.tab.LiveFollowFragment",
+                    lpparam.classLoader
+            );
+            if (liveFollowFragCls != null) {
+                XposedHelpers.findAndHookMethod(liveFollowFragCls, "QC", List.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                        if (!(param.args[0] instanceof List)) return;
+                        List<?> raw = (List<?>) param.args[0];
+                        boolean hasAd = false;
+                        for (Object item : raw) {
+                            if (isFollowAdDataItem(item)) {
+                                hasAd = true;
+                                break;
+                            }
+                        }
+                        if (hasAd) {
+                            java.util.ArrayList<Object> filtered = new java.util.ArrayList<>(raw.size());
+                            for (Object item : raw) {
+                                if (!isFollowAdDataItem(item)) {
+                                    filtered.add(item);
+                                }
+                            }
+                            param.args[0] = filtered;
+                            DouyuLog.d(TAG, "Filtered follow ad items in LiveFollowFragment.QC: " + raw.size() + " -> " + filtered.size());
+                        }
+                    }
+                });
                 sHookedRules++;
             }
         } catch (Throwable ignored) {}
@@ -1388,7 +1554,7 @@ public class AdBlockHook {
                             Log.w(TAG, "Failed to filter recContent", t);
                         }
 
-                        // 过滤大播放器/Banner流 recCard
+                        // 过滤大播放器/Banner流 recCard（含 cardBanner 内部广告轮播项）
                         try {
                             List<?> recCard = (List<?>) XposedHelpers.callMethod(recContentList, "getRecCard");
                             if (recCard != null) {
@@ -1401,7 +1567,29 @@ public class AdBlockHook {
                                     String ad = (String) XposedHelpers.callMethod(item, "getAd");
                                     if ((type != null && type == 2) || localAd != null || (!TextUtils.isEmpty(ad) && !"{}".equals(ad.trim()))) {
                                         it.remove();
+                                        continue;
                                     }
+                                    // 过滤 Banner 轮播卡片内部的广告 BannerItem，若剔除后为空则整张卡片移除
+                                    try {
+                                        List<?> cardBanner = (List<?>) XposedHelpers.callMethod(item, "getCardBanner");
+                                        if (cardBanner != null && !cardBanner.isEmpty()) {
+                                            boolean removedBannerAd = false;
+                                            java.util.Iterator<?> bit = cardBanner.iterator();
+                                            while (bit.hasNext()) {
+                                                Object bItem = bit.next();
+                                                if (bItem == null) continue;
+                                                Object localAdBean = XposedHelpers.callMethod(bItem, "getLocalAdBean");
+                                                String bAd = (String) XposedHelpers.callMethod(bItem, "getAd");
+                                                if (localAdBean != null || (!TextUtils.isEmpty(bAd) && !"{}".equals(bAd.trim()))) {
+                                                    bit.remove();
+                                                    removedBannerAd = true;
+                                                }
+                                            }
+                                            if (removedBannerAd && cardBanner.isEmpty()) {
+                                                it.remove();
+                                            }
+                                        }
+                                    } catch (Throwable ignored) {}
                                 }
                             }
                         } catch (Throwable ignored) {}
@@ -1418,6 +1606,37 @@ public class AdBlockHook {
         } catch (Throwable t) {
             Log.w(TAG, "Failed to hook NewHomeRecDataFactory$Companion", t);
         }
+
+        // 1.5 【NPE 兜底】防止其他路径进入 BannerHolderAd 时因 AdFactory.e -> null 导致 getAdVideoController() 空指针闪退
+        try {
+            Class<?> bannerHolderAdCls = XposedHelpers.findClassIfExists(
+                    "com.douyu.list.p.newhome.tabs.rec.items.banner.BannerHolderAd",
+                    lpparam.classLoader
+            );
+            if (bannerHolderAdCls != null) {
+                for (Method m : bannerHolderAdCls.getDeclaredMethods()) {
+                    if (m.getName().equals("f") && m.getParameterTypes().length == 2) {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                                try {
+                                    Object adView = XposedHelpers.getObjectField(param.thisObject, "d");
+                                    if (adView == null || XposedHelpers.callMethod(adView, "getAdVideoController") == null) {
+                                        if (adView instanceof View) {
+                                            ((View) adView).setVisibility(View.GONE);
+                                        }
+                                        param.setResult(null);
+                                    }
+                                } catch (Throwable ignored) {
+                                    param.setResult(null);
+                                }
+                            }
+                        });
+                    }
+                }
+                sHookedRules++;
+            }
+        } catch (Throwable ignored) {}
 
         // 2. 【核心修复：动态页关注流数据源层彻底剔除广告与推广】
         // 动态页由 FeedListWarpData 加载，包含 DynamicAdItem（渲染语音厅、游戏联运等推广卡片）
@@ -1490,7 +1709,7 @@ public class AdBlockHook {
             }
         } catch (Throwable ignored) {}
 
-        // 5. 底层拦截并折叠所有官方信息流与动态广告卡片 View 类
+        // 5. 底层拦截并折叠所有官方信息流、动态与直播间广告卡片 View 类
         String[] adViewClasses = new String[]{
                 "com.douyu.sdk.ad.douyu.view.AdShadowRoomCardView",
                 "com.douyu.sdk.ad.douyu.view.NewHomeAdShadowRoomCardView",
@@ -1498,12 +1717,24 @@ public class AdBlockHook {
                 "com.douyu.sdk.ad.douyu.view.AdDynamicCardView",
                 "com.douyu.sdk.ad.douyu.view.AdRoomSelectedView",
                 "com.douyu.sdk.ad.douyu.view.AdFollowFakeRoomView",
+                "com.douyu.sdk.ad.douyu.view.AdLiveFlowView",
+                "com.douyu.sdk.ad.douyu.view.AdLiveFlowView16To9",
+                "com.douyu.sdk.ad.douyu.view.AdLiveFlowView16To9ForFollow",
+                "com.douyu.sdk.ad.douyu.view.AdNativeView",
+                "com.douyu.sdk.ad.douyu.view.AdNative2View",
+                "com.douyu.sdk.ad.douyu.view.AdTextView",
                 "com.douyu.sdk.ad.douyu.view.AdImgView",
                 "com.douyu.sdk.ad.douyu.view.AdFlowView",
                 "com.douyu.sdk.ad.douyu.view.AdBannerView",
                 "com.douyu.sdk.ad.douyu.view.AdBannerBView",
                 "com.douyu.sdk.ad.douyu.view.AdCustomBannerView",
                 "com.douyu.sdk.ad.douyu.view.CloseRoomAdView",
+                "com.douyu.module.player.p.liveclose.rambo.widget.CloseRoomAdViewFullscreen",
+                "com.douyu.sdk.ad.douyu.room.view.AdBizSuptView",
+                "com.douyu.sdk.ad.douyu.room.view.AdLiveView",
+                "com.douyu.sdk.ad.douyu.room.view.AdBrandView",
+                "com.douyu.sdk.ad.douyu.room.view.AdSysMsgView",
+                "com.douyu.sdk.ad.douyu.room.view.AdVivoView",
                 "com.douyu.sdk.ad.douyu.view.DyIAdView",
                 "com.douyu.sdk.ad.AdView",
                 "com.douyu.module.yuba2.dynamic.common.card.view.FollowRecommendFollowUserCardView"
@@ -1550,67 +1781,88 @@ public class AdBlockHook {
             Log.w(TAG, "Failed to hook RecyclerView.Adapter.bindViewHolder", t);
         }
 
-        // 7. 针对具体的 DYMultiTypeAdapter、DynamicFeedAdapter 等做具体实现类 Hook
-        String[] concreteAdapters = new String[]{
-                "com.douyu.module.list.nf.adapter.DYMultiTypeAdapter",
-                "com.douyu.module.yuba2.dynamic.common.adapter.DynamicFeedAdapter"
-        };
-        for (String adapterName : concreteAdapters) {
+        // 注：DYMultiTypeAdapter 与 DynamicFeedAdapter 均继承自 RecyclerView.Adapter，
+        // 已被上方 RecyclerView$Adapter.bindViewHolder 统一覆盖，不再重复 Hook onBindViewHolder 避免双重遍历。
+    }
+
+    private static boolean isFollowAdDataItem(Object item) {
+        if (item == null) return false;
+        String clsName = item.getClass().getName();
+        if (clsName.endsWith("LiveFollowAdData") || clsName.contains("AdBean")) {
+            return true;
+        }
+        if (clsName.endsWith("WrapperModel")) {
             try {
-                Class<?> cls = XposedHelpers.findClassIfExists(adapterName, lpparam.classLoader);
-                if (cls != null) {
-                    for (Method m : cls.getDeclaredMethods()) {
-                        if (m.getName().equals("onBindViewHolder") && !java.lang.reflect.Modifier.isAbstract(m.getModifiers())) {
-                            XposedBridge.hookMethod(m, new XC_MethodHook() {
-                                @Override
-                                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                                    if (param.args.length > 0 && param.args[0] != null) {
-                                        try {
-                                            View itemView = (View) XposedHelpers.getObjectField(param.args[0], "itemView");
-                                            if (itemView != null) {
-                                                handleAdItemView(itemView);
-                                            }
-                                        } catch (Throwable ignored) {}
-                                    }
-                                }
-                            });
-                        }
-                    }
-                    sHookedRules++;
-                    DouyuLog.d(TAG, "Hooked concrete adapter: " + adapterName);
+                int type = (Integer) XposedHelpers.callMethod(item, "getType");
+                if (type == 100201) {
+                    return true;
                 }
             } catch (Throwable ignored) {}
         }
+        return false;
     }
 
+    // 仅在主线程访问，无需 Collections.synchronizedMap 锁开销
     private static final java.util.Map<View, int[]> sCollapsedAdViewParams =
-            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<View, int[]>());
+            new java.util.WeakHashMap<View, int[]>();
 
-    private static void handleAdItemView(View itemView) {
+    private static void handleAdItemView(final View itemView) {
+        if (itemView == null || android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            return;
+        }
         try {
             boolean isAd = isAdItem(itemView, 0);
 
             if (isAd) {
-                itemView.setVisibility(View.GONE);
+                boolean changed = false;
+                if (itemView.getVisibility() != View.GONE) {
+                    itemView.setVisibility(View.GONE);
+                    changed = true;
+                }
                 ViewGroup.LayoutParams lp = itemView.getLayoutParams();
-                if (lp != null) {
-                    if (!sCollapsedAdViewParams.containsKey(itemView) && (lp.width != 0 || lp.height != 0)) {
+                if (lp != null && (lp.width != 0 || lp.height != 0)) {
+                    if (!sCollapsedAdViewParams.containsKey(itemView)) {
                         sCollapsedAdViewParams.put(itemView, new int[]{lp.width, lp.height});
                     }
                     lp.width = 0;
                     lp.height = 0;
-                    itemView.setLayoutParams(lp);
+                    changed = true;
+                }
+                // 避免在 RecyclerView.onLayout() 期间同步调用 setLayoutParams() 触发 requestLayout() 重入
+                if (changed && itemView.isAttachedToWindow() && !itemView.isInLayout()) {
+                    itemView.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (itemView.isAttachedToWindow() && !itemView.isInLayout()) {
+                                itemView.requestLayout();
+                            }
+                        }
+                    });
                 }
             } else {
                 // 仅当该 itemView 之前被本模块作为广告折叠过时，在复用时精准还原其原始尺寸与可见性
                 int[] origSize = sCollapsedAdViewParams.remove(itemView);
                 if (origSize != null) {
-                    itemView.setVisibility(View.VISIBLE);
+                    boolean changed = false;
+                    if (itemView.getVisibility() != View.VISIBLE) {
+                        itemView.setVisibility(View.VISIBLE);
+                        changed = true;
+                    }
                     ViewGroup.LayoutParams lp = itemView.getLayoutParams();
-                    if (lp != null) {
+                    if (lp != null && (lp.width != origSize[0] || lp.height != origSize[1])) {
                         lp.width = origSize[0];
                         lp.height = origSize[1];
-                        itemView.setLayoutParams(lp);
+                        changed = true;
+                    }
+                    if (changed && itemView.isAttachedToWindow() && !itemView.isInLayout()) {
+                        itemView.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (itemView.isAttachedToWindow() && !itemView.isInLayout()) {
+                                    itemView.requestLayout();
+                                }
+                            }
+                        });
                     }
                 }
             }
@@ -1625,6 +1877,8 @@ public class AdBlockHook {
      */
     private static boolean isAdItem(View v, int depth) {
         if (v == null || depth > 8) return false;
+        // 跳过已被隐藏的子树（depth == 0 的根 itemView 不能跳过，防止被本模块折叠过的复用 View 漏检）
+        if (depth > 0 && v.getVisibility() == View.GONE) return false;
 
         String clsName = v.getClass().getName();
         if (clsName.contains("AdShadowRoomCardView")
@@ -1633,6 +1887,15 @@ public class AdBlockHook {
                 || clsName.contains("AdDynamicCardView")
                 || clsName.contains("AdRoomSelectedView")
                 || clsName.contains("AdFollowFakeRoomView")
+                || clsName.contains("AdLiveFlowView")
+                || clsName.contains("AdNativeView")
+                || clsName.contains("AdNative2View")
+                || clsName.contains("AdTextView")
+                || clsName.contains("AdBizSuptView")
+                || clsName.contains("AdLiveView")
+                || clsName.contains("AdBrandView")
+                || clsName.contains("AdSysMsgView")
+                || clsName.contains("CloseRoomAdView")
                 || clsName.contains("AdFlowView")
                 || clsName.contains("PtgRound")
                 || clsName.contains("DyIAdView")
